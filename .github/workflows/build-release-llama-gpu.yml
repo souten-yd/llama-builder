@@ -9,6 +9,17 @@ on:
         default: "false"
         type: choice
         options: ["false", "true"]
+      target:
+        description: "作る対象。macos-metal は macOS 版だけを作り、リリースは作らない（成果物を確かめてから既存のリリースへ足す）"
+        required: false
+        default: "all"
+        type: choice
+        options: ["all", "macos-metal"]
+      llama_tag:
+        description: "macos-metal だけを作るときの llama.cpp のタグ（例 b13002）。空なら最新"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -60,7 +71,7 @@ jobs:
           echo "should_build=${should_build}" >> "$GITHUB_OUTPUT"
 
   build-matrix:
-    if: needs.prepare.outputs.should_build == 'true'
+    if: needs.prepare.outputs.should_build == 'true' && inputs.target != 'macos-metal'
     needs: prepare
     runs-on: ${{ matrix.runs_on }}
     strategy:
@@ -447,11 +458,49 @@ jobs:
           path: dist/llama-windows-vulkan-x64.zip
           if-no-files-found: error
 
+  # Apple シリコンの Mac 用。1 つの実行ファイルにまとめ（共有ライブラリなし・Metal の計算コードも内蔵）、
+  # Homebrew などの外の部品に頼らない。OpenSSL は使わない（127.0.0.1 で待ち受けるだけで、TLS は要らない）。
+  build-macos:
+    if: needs.prepare.outputs.should_build == 'true' || inputs.target == 'macos-metal'
+    needs: prepare
+    runs-on: macos-26
+    env:
+      LLAMA_TAG: ${{ inputs.target == 'macos-metal' && inputs.llama_tag || needs.prepare.outputs.latest_tag }}
+    steps:
+      - name: Check tag
+        run: '[[ "$LLAMA_TAG" =~ ^b[0-9]+$ ]]'
+      - name: Clone llama.cpp source
+        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git llama.cpp
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake -S llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+          cmake --build build --config Release -j "$(sysctl -n hw.ncpu)" --target llama-server llama-cli llama-bench
+      - name: Verify and package
+        run: |
+          set -euo pipefail
+          name="llama-macos-metal-arm64-$LLAMA_TAG"
+          mkdir -p "dist/$name"
+          cp build/bin/llama-server build/bin/llama-cli build/bin/llama-bench llama.cpp/LICENSE "dist/$name/"
+          "dist/$name/llama-server" --version
+          # macOS に元からある部品だけで動くこと
+          if otool -L "dist/$name/llama-server" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then echo "外の部品に頼っています" >&2; exit 1; fi
+          tar -C dist -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-macos-metal-arm64
+          path: llama-macos-metal-arm64-*.tar.gz
+          if-no-files-found: error
+
   release:
     needs:
       - prepare
       - build-matrix
-    if: always() && needs.prepare.result == 'success' && (needs.build-matrix.result == 'success' || needs.build-matrix.result == 'skipped')
+      - build-macos
+    if: always() && inputs.target != 'macos-metal' && needs.prepare.result == 'success' && (needs.build-matrix.result == 'success' || needs.build-matrix.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Skip because release already exists
@@ -481,6 +530,7 @@ jobs:
             - Linux amd64 Vulkan for AMD GPUs
             - Linux amd64 ROCm for Radeon AI PRO R9700
             - Windows amd64 Vulkan
+            - macOS arm64 Metal
 
             Upstream tag: `${{ needs.prepare.outputs.latest_tag }}`
           files: |
